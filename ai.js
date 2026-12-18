@@ -1,7 +1,8 @@
-// Higanbana Steel v1.0: bots. A bot fills in the same input object a player's keyboard and mouse would, so it plays by the same
+// Higanbana Steel v2.0: bots. A bot fills in the same input object a player's keyboard and mouse would, so it plays by the same
 // rules. It reads the incoming attack direction after a reaction delay and guards the matching side (or parries / dodges), counters
 // guard breaks, picks attack directions you aren't guarding (on higher difficulty), feints, chains, watches its stamina, keeps
-// its distance, stays off ledges and tries to throw you into hazards. Also drives the training dummy. Runs in Node for tests.
+// its distance, stays off ledges, out of fires and around pillars, tries to throw you into hazards, switches to the half-sword grip
+// against plate, taunts after a win, and follows story goals (walk to a gate, escort a path). Also drives the training dummy. Runs in Node.
 (function (root) {
 'use strict';
 const isNode = typeof module !== 'undefined' && module.exports;
@@ -23,10 +24,25 @@ function think(m, f) {
   const D = DIFF[Math.max(0, Math.min(2, f.diff | 0))];
   const ai = brain(m, f), now = m.t, rnd = m.rand;
   if (f.ctrl === 'dummy') return dummy(m, f, ai, inp);
-  const T = S.byId(m, f.target) || S.nearestEnemy(m, f);
-  if (!T || !S.alive(T)) { inp.stance = ai.stance; return inp; }
+  // story roles: an escorted NPC walks its path and never attacks; raiders head for a goal until someone stands in the way
+  if (f.role === 'escort') return walkTo(m, f, inp, f.goal, 0.75);
+  let T = S.byId(m, f.target) || S.nearestEnemy(m, f);
+  if (f.goal && f.state === 'idle') { const n = S.nearestEnemy(m, f); if (!n || S.dist(f, n) > 3.4) return walkTo(m, f, inp, f.goal, 1); }
+  if (!T || !S.alive(T)) {
+    inp.stance = ai.stance;
+    // won the round: a taunt now and then
+    if (m.phase === 'roundEnd' && f.state === 'idle' && !ai.taunted && S.alive(f)) { ai.taunted = true; if (rnd() < 0.6) inp.emote = 1 + Math.floor(rnd() * 5); }
+    return inp;
+  }
+  if (m.phase === 'cut') { inp.lock = false; return inp; }
+  if (m.phase === 'intro') { ai.taunted = false; if (!ai.introT) { ai.introT = 1; if (rnd() < 0.3) inp.emote = rnd() < 0.5 ? 1 : 4; } }
   inp.target = T.id; inp.lock = true;
-  const d = S.dist(f, T), reach = R.CLASSES[f.cls].moves.light.reach;
+  const d = S.dist(f, T), reach = f.moves.light.reach;
+  // half-sword grip against plate, back to the full grip against soft targets
+  if (f.state === 'idle' && R.GE.WEAPONS[f.wid].alt && f.diff >= 1 && now > (ai.gripT || 0)) {
+    ai.gripT = now + 3 + rnd() * 3; const plate = T.armor.torso.tier >= 3 && T.armor.torso.int > 0.3;
+    if (plate !== f.alt && rnd() < 0.7) { inp.grip = true; return inp; }
+  }
   const press = (a, at) => ai.q.push({ t: at == null ? now : at, a });
   // ---------------- read incoming attacks
   for (const E of S.enemies(m, f)) {
@@ -93,6 +109,12 @@ function think(m, f) {
   if (f.state !== 'attack') ai.chained = false;
   if (f.state === 'attack' && f.lastResult === 'block' && f.move && f.move.kind === 'light') ai.oppBlocks++;
   const lowStam = D.care && f.stam < 28;
+  // outnumbering a lone fighter (story waves, Gauntlet, career): take turns. While a teammate is swinging at the same target, or swung
+  // in the last moment, wait and circle instead of piling on, so a group fight is hard but readable
+  if (f.state === 'idle' && now >= ai.nextAtk && (m.mode === 'story' || m.mode === 'gauntlet') && !m.cfg.freeForAll && T.team === 0 && f.team !== 0) {
+    const busy = m.fighters.some((o) => o !== f && o.team === f.team && S.alive(o) && o.ctrl === 'bot' && (o.target === T.id || S.nearestEnemy(m, o) === T) && (o.state === 'attack' || (o.ai && now - (o.ai.atkAt || -9) < 0.75)));
+    if (busy) { ai.nextAtk = now + 0.35 + rnd() * 0.5; ai.waitT = ai.nextAtk; }
+  }
   if (f.state === 'idle' && now >= ai.nextAtk && d <= reach + 0.35 && !lowStam && m.phase === 'fight' && T.state !== 'down' && T.state !== 'getup') {
     const r = rnd();
     let dir = Math.floor(rnd() * 3);
@@ -104,7 +126,7 @@ function think(m, f) {
     else if (r < gbRate + 0.07 && d < 2.6 && f.stam > 40) { const [fx, fz] = S.fwd(f); inp.mx = fx; inp.mz = fz; inp.dodge = true; ai.special = now; }
     else if (r < gbRate + 0.37) { inp.heavy = true; if (rnd() < D.feint) ai.feintAt = 0.25 + rnd() * 0.15; }
     else inp.light = true;
-    ai.nextAtk = now + (0.45 + rnd() * 1.0) / D.aggr;
+    ai.atkAt = now; ai.nextAtk = now + (0.45 + rnd() * 1.0) / D.aggr;
     return finishMove(m, f, T, ai, inp, d, reach, D, true);
   }
   if (ai.special && f.state === 'dodge' && f.st > 0.1) { inp.heavy = true; ai.special = 0; }
@@ -112,8 +134,21 @@ function think(m, f) {
 }
 const lerp = (r, t) => r[0] + (r[1] - r[0]) * t;
 function nearestHazard(m, f) {
-  const a = S.distToHazard(m.arena, f.x, f.z, 'ledge'), b = S.distToHazard(m.arena, f.x, f.z, 'spikes');
-  const h = a.d < b.d ? a : b; return h.d < 1e8 ? h : null;
+  const a = S.distToHazard(m.arena, f.x, f.z, 'ledge'), b = S.distToHazard(m.arena, f.x, f.z, 'spikes'), c = S.distToHazard(m.arena, f.x, f.z, 'fire');
+  let h = a.d < b.d ? a : b; if (c.d < h.d) h = c; return h.d < 1e8 ? h : null;
+}
+function walkTo(m, f, inp, g, sp) {
+  inp.lock = false; if (!g) return inp;
+  let mx = g.x - f.x, mz = g.z - f.z; const l = Math.hypot(mx, mz); if (l < 0.3) return inp;
+  mx /= l; mz /= l; const av = avoid(m, f); mx += av[0]; mz += av[1]; const l2 = Math.hypot(mx, mz) || 1;
+  inp.mx = mx / l2 * sp; inp.mz = mz / l2 * sp; return inp;
+}
+// steer away from fires and around pillars / trees
+function avoid(m, f) {
+  let ax = 0, az = 0; const ar = m.arena;
+  for (const z of ar.fires || []) { const dx = f.x - z.x, dz = f.z - z.z, d = Math.hypot(dx, dz) || 1e-3, e = d - z.r; if (e < 1.8) { const w = (1.8 - e) / 1.8 * 1.6; ax += dx / d * w; az += dz / d * w; } }
+  for (const o of ar.obstacles || []) { const dx = f.x - o.x, dz = f.z - o.z, d = Math.hypot(dx, dz) || 1e-3, e = d - o.r; if (e < 1.0) { const w = (1.0 - e) * 0.8; ax += dx / d * w; az += dz / d * w; } }
+  return [ax, az];
 }
 function finishMove(m, f, T, ai, inp, d, reach, D, attacking) {
   if (inp.dodge) return inp;
@@ -122,6 +157,7 @@ function finishMove(m, f, T, ai, inp, d, reach, D, attacking) {
   let lf = 0, lr = 0;
   const lowStam = D.care && f.stam < 28;
   if (lowStam || f.exhausted) { lf = d < 4 ? -1 : 0; lr = ai.strafe * 0.6; }
+  else if (now < (ai.waitT || 0)) { const hold = reach + 1.4; lf = d > hold + 0.4 ? 0.6 : d < hold ? -0.7 : 0; lr = ai.strafe * 0.3; } // waiting its turn: hang back in sight
   else if (d > reach + 0.15) lf = 1;
   else if (d < 1.1) lf = -0.8;
   else { lr = ai.strafe * 0.55; lf = d > reach - 0.2 ? 0.3 : 0; }
@@ -131,6 +167,7 @@ function finishMove(m, f, T, ai, inp, d, reach, D, attacking) {
   // stay away from hazards
   const hz = nearestHazard(m, f);
   if (hz && hz.d < 2.6) { const ax = f.x - hz.x, az = f.z - hz.z, l = Math.hypot(ax, az) || 1; const w = (2.6 - hz.d) / 2.6; mx += ax / l * w * 1.5; mz += az / l * w * 1.5; }
+  const av = avoid(m, f); mx += av[0]; mz += av[1];
   const l = Math.hypot(mx, mz); if (l > 1) { mx /= l; mz /= l; }
   inp.mx = mx; inp.mz = mz;
   return inp;

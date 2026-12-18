@@ -1,13 +1,14 @@
-// Higanbana Steel v1.0: online play, peer-to-peer over WebRTC (PeerJS, same approach as Higanbana Strike v3 and Gates).
+// Higanbana Steel v2.0: online play, peer-to-peer over WebRTC (PeerJS, same approach as Higanbana Strike v3 and Gates).
 // The host's browser runs the whole fight (sim, ragdolls and bots). Clients send their input about 30 times a second and draw
 // snapshots the host sends 20 times a second (fighter state plus every ragdoll point, smoothed between snapshots).
-// 1v1 Duel or 2v2 Brawl; bots fill empty slots; if a player leaves, a bot takes over their fighter.
+// 1v1 Duel or 2v2 Brawl; bots fill empty slots; if a player leaves, a bot takes over their fighter. Each player brings a stock fighter or
+// one of their own characters (body, gear, weapon, heraldry); the host cleans it with sanitizeChar before anyone sees it.
 'use strict';
 const SNAP_DT = 1 / 20, IN_DT = 1 / 30, MAXP = 4;
 let net = null, pendingJoin = null;
 const cleanName = (n) => String(n || '').replace(/[^\w .\-\[\]]/g, '').slice(0, 16) || 'Player';
 const r2 = (v) => Math.round(v * 100) / 100, r3 = (v) => Math.round(v * 1000) / 1000;
-const STATES = ['idle', 'attack', 'blockstun', 'stagger', 'parried', 'dodge', 'gb', 'gbMiss', 'gbHold', 'gbHeld', 'thrown', 'down', 'getup', 'exec', 'execVictim', 'dead', 'fall'];
+const STATES = ['idle', 'attack', 'blockstun', 'stagger', 'parried', 'dodge', 'gb', 'gbMiss', 'gbHold', 'gbHeld', 'thrown', 'down', 'getup', 'exec', 'execVictim', 'dead', 'fall', 'recoil', 'emote', 'regrip'];
 const MOVEKEYS = ['', 'light', 'light2', 'heavy', 'finisher', 'dodgeLight', 'special', 'exec'];
 function mpStatus(t, bad) { const e = $('mpStatus'); if (e) { e.textContent = t; e.className = bad ? 'bad' : ''; } }
 $('mMulti').onclick = () => { click(); showScreen('mp'); renderMp(); };
@@ -16,8 +17,8 @@ window.openMpJoin = function (code) { pendingJoin = NET ? NET.cleanCode(code) : 
 function lobbyPlayers() {
   if (!net) return [];
   if (net.role === 'client') return net.players || [];
-  const out = [Object.assign({ pid: 'host', host: true, ping: 0 }, net.me)];
-  for (const p of net.peers.values()) out.push({ pid: p.pid, name: p.name, team: p.team, cls: p.cls, ping: p.ping | 0 });
+  const out = [Object.assign({ pid: 'host', host: true, ping: 0, cls: net.me.char.cls }, net.me)];
+  for (const p of net.peers.values()) out.push({ pid: p.pid, name: p.name, team: p.team, cls: p.char.cls, char: p.char, ping: p.ping | 0 });
   return out;
 }
 const perTeam = () => (net && net.cfg.mode === 'brawl' ? 2 : 1);
@@ -36,7 +37,7 @@ function renderMp() {
   }
   const host = net.role === 'host', mine = host ? 'host' : net.myPid;
   const share = location.origin + location.pathname + '?join=' + net.code;
-  const rows = lobbyPlayers().map((p) => `<tr><td>${esc(p.name)}${p.host ? ' <span class="dim">HOST</span>' : ''}${p.pid === mine ? ' (you)' : ''}</td><td style="color:${p.team ? '#ff8a80' : '#8ab8ff'}">${p.team ? 'Red' : 'Blue'}</td><td>${R.CLASSES[p.cls] ? R.CLASSES[p.cls].name : '-'}</td><td>${p.host ? '' : (p.ping | 0) + ' ms'}</td></tr>`).join('');
+  const rows = lobbyPlayers().map((p) => `<tr><td>${esc(p.name)}${p.host ? ' <span class="dim">HOST</span>' : ''}${p.pid === mine ? ' (you)' : ''}</td><td style="color:${p.team ? '#ff8a80' : '#8ab8ff'}">${p.team ? 'Red' : 'Blue'}</td><td>${p.char ? esc(p.char.name) + ' <span class="dim">(' + R.CLASSES[p.char.cls].name + ', ' + GE.WEAPONS[p.char.weapon].name + ')</span>' : '-'}</td><td>${p.host ? '' : (p.ping | 0) + ' ms'}</td></tr>`).join('');
   const me2 = lobbyPlayers().find((p) => p.pid === mine) || {};
   const cfg = net.cfg;
   box.innerHTML = `<div class="mpcode">Room code <b>${esc(net.code)}</b> <button class="pbtn sm" id="mpCopy">Copy invite link</button></div><div class="mplink">${esc(share)}</div>
@@ -45,7 +46,7 @@ function renderMp() {
     <div class="set"><span>Arena${host ? '' : ' (host picks)'}</span><span>${S.ARENA_IDS.map((a) => `<button class="tog ${cfg.arena === a ? 'on' : ''}" ${host ? `data-ar="${a}"` : 'disabled'}>${S.ARENAS[a].name}</button>`).join('')}</span></div>
     <div class="set"><span>Bots${host ? '' : ' (host picks)'}</span><span>${AI.DIFF.map((d, i) => `<button class="tog ${cfg.diff === i ? 'on' : ''}" ${host ? `data-diff="${i}"` : 'disabled'}>${d.name}</button>`).join('')}</span></div>
     <div class="set"><span>Your team</span><span><button class="tog ${me2.team === 0 ? 'on' : ''}" data-mt="0">Blue</button><button class="tog ${me2.team === 1 ? 'on' : ''}" data-mt="1">Red</button></span></div>
-    <div class="set"><span>Your fighter</span><span>${R.CLASS_IDS.map((c) => `<button class="tog ${me2.cls === c ? 'on' : ''}" data-cl="${c}">${R.CLASSES[c].name}</button>`).join('')}</span></div>
+    <div class="set slot"><span>Your fighter</span><span>${R.CLASS_IDS.map((c) => `<button class="tog ${settings.pick === 'c:' + c ? 'on' : ''}" data-cl="c:${c}">${R.CLASSES[c].name}</button>`).join('')}${profile.chars.map((c, i) => `<button class="tog ${settings.pick === 'u:' + i ? 'on' : ''}" data-cl="u:${i}">${esc(c.name)}</button>`).join('')}</span></div>
     <div id="mpStatus">${net.started ? 'Fight in progress' : host ? 'Send the link, then press Start. Empty slots get bots.' : 'Waiting for the host to start...'}</div>
     ${host ? `<button class="pbtn" id="mpStart" ${net.started ? 'disabled' : ''}>Start fight</button> ` : ''}<button class="pbtn" id="mpLeave">${host ? 'Close room' : 'Leave'}</button>
     <div class="mpnote">Peer-to-peer over WebRTC with the public PeerJS broker. No game server: if the host leaves, the fight ends.</div>`;
@@ -65,7 +66,7 @@ async function mpHost() {
   AU && AU.init(); mpStatus('Creating a room...');
   try {
     const code = await NET.host({ msg: hostMsg, open: () => {}, close: hostPeerClosed, error: (e) => mpStatus('Network error: ' + (e && e.type || e), true) });
-    net = { role: 'host', code, peers: new Map(), cfg: { mode: 'duel', arena: settings.arena, diff: settings.diff }, started: false, me: { name: settings.name, team: 0, cls: settings.cls }, snapT: 0 };
+    net = { role: 'host', code, peers: new Map(), cfg: { mode: 'duel', arena: settings.arena, diff: settings.diff }, started: false, me: { name: settings.name, team: 0, char: GE.sanitizeChar(charFromPick(settings.pick)) }, snapT: 0 };
     NETS.role = 'host'; renderMp();
   } catch (e) { mpStatus(String(e && e.message || e), true); }
 }
@@ -74,12 +75,13 @@ function mpSetTeam(t) {
   if (net.role === 'host') { if (!net.started && (net.me.team === t || teamCount(t) < perTeam())) { net.me.team = t; lobbyBroadcast(); renderMp(); } }
   else NET.toHost({ t: 'team', team: t });
 }
-function mpPick(c) {
-  if (!net || !R.CLASSES[c]) return; click(); settings.cls = c; saveSettings();
-  if (net.role === 'host') { net.me.cls = c; lobbyBroadcast(); renderMp(); } else NET.toHost({ t: 'pick', cls: c, cos: cosOf(c) });
+function mpPick(pk) {
+  if (!net) return; if (!R.CLASSES[pk]) { /* v2 picks: c:<class> or u:<index> */ } else pk = 'c:' + pk;
+  click(); settings.pick = pk; const ch = GE.sanitizeChar(charFromPick(pk)); settings.cls = ch.cls; saveSettings();
+  if (net.role === 'host') { net.me.char = ch; lobbyBroadcast(); renderMp(); } else NET.toHost({ t: 'pick', char: ch });
 }
 function lobbyBroadcast() { if (!net || net.role !== 'host') return; NET.broadcast({ t: 'lobby', players: lobbyPlayers(), cfg: net.cfg, started: net.started, code: net.code }); if ($('mp').style.display !== 'none') renderMp(); }
-function okCos(c) { const o = {}; if (c && typeof c === 'object') { for (const k of ['p', 's']) if (MD.PALETTE.find((p) => p.id === c[k])) o[k] = c[k]; for (const x of MD.EXTRAS) if (c[x.id]) o[x.id] = true; } return o; }
+function okChar(c, name) { const ch = GE.sanitizeChar(c && typeof c === 'object' ? c : {}); if (name) ch.name = cleanName(name); return ch; }
 function hostMsg(pid, m) {
   if (!m || typeof m !== 'object' || !net) return;
   let p = net.peers.get(pid);
@@ -87,7 +89,7 @@ function hostMsg(pid, m) {
     if (m.ver !== VERSION) { NET.send(pid, { t: 'reject', why: `Version mismatch: host has ${VERSION}, you have ${m.ver}. Reload the page.` }); NET.kick(pid); return; }
     if (net.peers.size + 1 >= MAXP) { NET.send(pid, { t: 'reject', why: 'The room is full (4 players).' }); NET.kick(pid); return; }
     const team = teamCount(0) <= teamCount(1) ? 0 : 1;
-    p = { pid, lastSeen: performance.now(), name: cleanName(m.name), team, cls: R.CLASSES[m.cls] ? m.cls : 'ronin', cos: okCos(m.cos), ping: 0, fid: -1, inp: S.blankInput() };
+    p = { pid, lastSeen: performance.now(), name: cleanName(m.name), team, char: okChar(m.char || { cls: m.cls }), ping: 0, fid: -1, inp: S.blankInput() };
     net.peers.set(pid, p); NET.send(pid, { t: 'welcome', you: pid });
     if (net.started) joinRunning(p); else { fixTeams(); lobbyBroadcast(); }
     return;
@@ -96,12 +98,13 @@ function hostMsg(pid, m) {
   p.lastSeen = performance.now();
   switch (m.t) {
     case 'team': if (!net.started && (m.team === 0 || m.team === 1) && (p.team === m.team || teamCount(m.team) < perTeam())) { p.team = m.team; lobbyBroadcast(); } break;
-    case 'pick': if (!net.started && R.CLASSES[m.cls]) { p.cls = m.cls; p.cos = okCos(m.cos); lobbyBroadcast(); } break;
+    case 'pick': if (!net.started) { p.char = okChar(m.char || { cls: m.cls }); lobbyBroadcast(); } break;
     case 'ping': NET.send(pid, { t: 'pong', ts: m.ts }); p.ping = Math.max(0, Math.min(999, +m.rtt || 0)); break;
     case 'in': if (net.started && m.i && typeof m.i === 'object') {
       const i = m.i, q = p.inp; const n = (v, a, b) => Math.max(a, Math.min(b, +v || 0));
       q.mx = n(i.mx, -1, 1); q.mz = n(i.mz, -1, 1); q.stance = (i.st | 0) % 3; q.lock = !!i.lk; q.target = i.tg | 0; q.sprint = !!i.sp; q.mt += n(i.mt, 0, 2000);
-      for (const a of ['light', 'heavy', 'feint', 'gb', 'dodge']) if (i[a]) q[a] = true;
+      for (const a of ['light', 'heavy', 'feint', 'gb', 'dodge', 'grip']) if (i[a]) q[a] = true;
+      if (i.em) q.emote = Math.max(0, Math.min(5, i.em | 0));
     } break;
   }
 }
@@ -117,8 +120,8 @@ function buildCfg() {
   const humans = lobbyPlayers();
   for (const t of [0, 1]) {
     const hs = humans.filter((h) => h.team === t).slice(0, pt);
-    for (const h of hs) { const peer = h.pid === 'host' ? null : net.peers.get(h.pid); fighters.push({ cls: h.cls, team: t, ctrl: h.pid === 'host' ? 'player' : 'remote', pid: h.pid, name: h.name, cos: h.pid === 'host' ? cosOf(h.cls) : (peer ? peer.cos : {}) }); used.push(h.name); }
-    for (let i = hs.length; i < pt; i++) fighters.push({ cls: pick(R.CLASS_IDS), team: t, ctrl: 'bot', diff: net.cfg.diff, name: botName(used) + ' (bot)', cos: { p: t ? 'crimson' : 'indigo', s: pick(MD.PALETTE).id } });
+    for (const h of hs) { const ch = h.pid === 'host' ? net.me.char : net.peers.get(h.pid).char; fighters.push(specFromChar(ch, { team: t, ctrl: h.pid === 'host' ? 'player' : 'remote', pid: h.pid, name: h.name })); used.push(h.name); }
+    for (let i = hs.length; i < pt; i++) { const b = botSpec(pick(R.CLASS_IDS), t, net.cfg.diff, used, { p: t ? 'crimson' : 'azure', s: pick(GE.PALETTE).id }); b.name += ' (bot)'; fighters.push(b); }
   }
   return { mode: net.cfg.mode, arena: net.cfg.arena, seed: (Math.random() * 1e9) | 0, fighters };
 }
@@ -146,7 +149,7 @@ function hostRemoteInput(f) {
   const p = net && [...net.peers.values()].find((x) => x.pid === f.pid);
   if (!p) { f.ctrl = 'bot'; return AI.think(M, f); }
   const q = p.inp; const out = Object.assign({}, q);
-  for (const a of ['light', 'heavy', 'feint', 'gb', 'dodge']) q[a] = false; q.mt = 0;
+  for (const a of ['light', 'heavy', 'feint', 'gb', 'dodge', 'grip']) q[a] = false; q.mt = 0; q.emote = 0;
   return out;
 }
 function hostAfterTick() {
@@ -157,12 +160,13 @@ function hostAfterTick() {
   for (const p of [...net.peers.values()]) if (now - (p.lastSeen || now) > 20000) { hostPeerClosed(p.pid); NET.kick(p.pid); }
   const ev = net.evBuf.splice(0).filter((e) => e.type !== 'whiff').map((e) => { const o = {}; for (const k in e) { const v = e[k]; o[k] = typeof v === 'number' ? r2(v) : v; } return o; });
   const fs = M.fighters.map((f) => {
-    const flags = (f.exhausted ? 1 : 0) | (f.limp ? 2 : 0) | (f.weakArm ? 4 : 0) | (f.lock ? 8 : 0) | (f.iframe ? 16 : 0) | (f.sprint ? 32 : 0) | (f.feinted ? 64 : 0);
+    const flags = (f.exhausted ? 1 : 0) | (f.limp ? 2 : 0) | (f.weakArm ? 4 : 0) | (f.lock ? 8 : 0) | (f.iframe ? 16 : 0) | (f.sprint ? 32 : 0) | (f.feinted ? 64 : 0) | (f.alt ? 128 : 0) | (f.inFire ? 256 : 0);
     const arm = []; for (const l of R.LOCS) arm.push(f.armor[l].tier, r2(f.armor[l].int));
     const pts = Array.from(f.rag.p, r3);
-    return [f.id, STATES.indexOf(f.state), r2(f.st), r2(f.hp), r2(f.stam), flags, r2(f.x), r2(f.z), r2(f.yaw), f.guard, f.stance, f.moveDir, MOVEKEYS.indexOf(f.move && f.move.exec ? 'exec' : f.moveKey), r2(f.windupEff), r2(f.recoverEff), f.target, r2(f.bleed), arm, r2(f.walkPh), r2(f.walkAmt), f.partner, pts, f.name, f.ctrl === 'bot' ? 1 : 0, r2(f.travel), f.stats.dmg | 0, f.stats.hits, f.stats.blocks, f.stats.parries, f.stats.gbs, f.stats.kills];
+    return [f.id, STATES.indexOf(f.state), r2(f.st), r2(f.hp), r2(f.stam), flags, r2(f.x), r2(f.z), r2(f.yaw), f.guard, f.stance, f.moveDir, MOVEKEYS.indexOf(f.move && f.move.exec ? 'exec' : f.moveKey), r2(f.windupEff), r2(f.recoverEff), f.target, r2(f.bleed), arm, r2(f.walkPh), r2(f.walkAmt), f.partner, pts, f.name, f.ctrl === 'bot' ? 1 : 0, r2(f.travel), f.stats.dmg | 0, f.stats.hits, f.stats.blocks, f.stats.parries, f.stats.gbs, f.stats.kills, f.emoteId | 0];
   });
-  const snap = { t: 's', ph: M.phase, pt: r2(M.phaseT), sc: M.score, rd: M.round, rt: r2(M.rt), sl: r2(M.slowT), ov: M.over ? 1 : 0, w: M.winner, f: fs, ev };
+  const pr = M.props.map((p) => [r2(p.x), r2(p.z), r2(p.rot), r2(p.roll), p.broken ? 1 : 0]);
+  const snap = { t: 's', ph: M.phase, pt: r2(M.phaseT), sc: M.score, rd: M.round, rt: r2(M.rt), sl: r2(M.slowT), ov: M.over ? 1 : 0, w: M.winner, f: fs, ev, pr };
   NET.broadcast(snap);
 }
 window.netMatchOver = function () {
@@ -184,7 +188,7 @@ async function mpJoin(code) {
     net = { role: 'client', code, players: [], cfg: { mode: 'duel', arena: 'courtyard', diff: 1 }, started: false, myPid: null, rtt: 0, snaps: [], inT: 0 };
     NETS.role = 'client'; pendingJoin = null;
     net.pingTimer = setInterval(() => { if (net && net.role === 'client') NET.toHost({ t: 'ping', ts: performance.now(), rtt: net.rtt | 0 }); }, 2000);
-    NET.toHost({ t: 'hello', name: settings.name, ver: VERSION, cls: settings.cls, cos: cosOf(settings.cls) });
+    NET.toHost({ t: 'hello', name: settings.name, ver: VERSION, char: GE.sanitizeChar(charFromPick(settings.pick)) });
     renderMp();
   } catch (e) { mpStatus(String(e && e.message || e), true); }
 }
@@ -215,16 +219,18 @@ function applySnap(s) {
   for (const a of s.f) {
     const f = M.fighters[a[0]]; if (!f) continue;
     f.state = STATES[a[1]] || 'idle'; f.st = a[2]; f.hp = a[3]; f.stam = a[4];
-    const fl = a[5]; f.exhausted = !!(fl & 1); f.limp = !!(fl & 2); f.weakArm = !!(fl & 4); f.lock = !!(fl & 8); f.iframe = !!(fl & 16); f.sprint = !!(fl & 32);
+    const fl = a[5]; f.exhausted = !!(fl & 1); f.limp = !!(fl & 2); f.weakArm = !!(fl & 4); f.lock = !!(fl & 8); f.iframe = !!(fl & 16); f.sprint = !!(fl & 32); f.inFire = !!(fl & 256);
+    if (!!(fl & 128) !== !!f.alt) S.setAlt(f, !!(fl & 128));
     f.x = a[6]; f.z = a[7]; f.yaw = a[8]; f.guard = a[9]; f.stance = a[10]; f.moveDir = a[11];
-    const mk = MOVEKEYS[a[12]] || ''; f.moveKey = mk; f.move = mk === 'exec' ? { name: 'Finisher', kind: 'heavy', exec: true } : mk ? R.CLASSES[f.cls].moves[mk] : null; f.windupEff = a[13]; f.recoverEff = a[14];
+    const mk = MOVEKEYS[a[12]] || ''; f.moveKey = mk; f.move = mk === 'exec' ? S.execMove(f) : mk ? f.moves[mk] : null; f.windupEff = a[13]; f.recoverEff = a[14];
     f.target = a[15]; f.bleed = a[16];
     R.LOCS.forEach((l, i) => { f.armor[l].tier = a[17][i * 2]; f.armor[l].int = a[17][i * 2 + 1]; });
     f.walkPh = a[18]; f.walkAmt = a[19]; f.partner = a[20];
     f.netFrom = Float32Array.from(f.rag.p); f.netTo = Float32Array.from(a[21]); f.netK = 0;
     f.name = a[22]; f.travel = a[24];
-    f.stats.dmg = a[25]; f.stats.hits = a[26]; f.stats.blocks = a[27]; f.stats.parries = a[28]; f.stats.gbs = a[29]; f.stats.kills = a[30];
+    f.stats.dmg = a[25]; f.stats.hits = a[26]; f.stats.blocks = a[27]; f.stats.parries = a[28]; f.stats.gbs = a[29]; f.stats.kills = a[30]; f.emoteId = a[31] | 0;
   }
+  if (s.pr) s.pr.forEach((q, i) => { const p = M.props[i]; if (p) { p.x = q[0]; p.z = q[1]; p.rot = q[2]; p.roll = q[3]; p.broken = !!q[4]; } });
   for (const e of s.ev) evQ.push(e);
   if (s.ov && !M.over) { M.over = true; }
 }
@@ -240,7 +246,7 @@ function clientFrame(dt) {
   net.inT += dt;
   if (net.inT >= IN_DT) {
     net.inT = 0; const i = playerInput();
-    NET.toHost({ t: 'in', i: { mx: r2(i.mx), mz: r2(i.mz), st: i.stance, lk: i.lock ? 1 : 0, tg: i.target, sp: i.sprint ? 1 : 0, mt: Math.round(i.mt), light: i.light ? 1 : 0, heavy: i.heavy ? 1 : 0, feint: i.feint ? 1 : 0, gb: i.gb ? 1 : 0, dodge: i.dodge ? 1 : 0 } });
+    NET.toHost({ t: 'in', i: { mx: r2(i.mx), mz: r2(i.mz), st: i.stance, lk: i.lock ? 1 : 0, tg: i.target, sp: i.sprint ? 1 : 0, mt: Math.round(i.mt), light: i.light ? 1 : 0, heavy: i.heavy ? 1 : 0, feint: i.feint ? 1 : 0, gb: i.gb ? 1 : 0, dodge: i.dodge ? 1 : 0, grip: i.grip ? 1 : 0, em: i.emote | 0 } });
   }
   if (M.over && !endShown) { /* game loop shows the end screen */ }
 }

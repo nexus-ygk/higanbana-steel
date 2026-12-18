@@ -1,4 +1,4 @@
-// Higanbana Steel v1.0: synthesized sound (WebAudio only, no audio files). Steel clangs and parry rings, cuts and blunt hits,
+// Higanbana Steel v2.0: synthesized sound (WebAudio only, no audio files). Steel clangs and parry rings, cuts and blunt hits,
 // armor pings, swing whooshes that get louder and sharper with swing power, grunts and pain voices with a pitch per fighter,
 // footsteps, body falls, crowd, round drums and a sparse menu tune. Buses: effects and music into master -> compressor.
 // World sounds are panned by where they happen relative to the camera. Exposes window.HGSAudio.
@@ -58,6 +58,11 @@ const S = {
   click: (o, t) => { osc(o, t, 'triangle', 900, 700, 0.05, 0.18); },
   buy: (o, t) => { [0, 0.06, 0.12].forEach((d, i) => ring(o, t + d, 1200 + i * 300, 0.12, 0.4)); },
   locked: (o, t) => { osc(o, t, 'square', 180, 140, 0.12, 0.12); },
+  shield: (o, t, k) => { nz(o, t, 0.14, 'lowpass', 900, 1.2, 0.5 * k, 0.002, 200); osc(o, t, 'sine', 130, 70, 0.18, 0.4 * k); ring(o, t + 0.005, 520, 0.06 * k, 0.35); },
+  clash: (o, t, k) => { ring(o, t, 760 * rv(1, 0.08), 0.22 * k, 0.9); ring(o, t + 0.04, 990 * rv(1, 0.08), 0.14 * k, 0.7); nz(o, t, 0.08, 'highpass', 3000, 0.7, 0.3 * k); },
+  fire: (o, t, k) => { for (let i = 0; i < 5; i++) nz(o, t + Math.random() * 0.3, 0.03, 'bandpass', 1800 + Math.random() * 2000, 2, 0.12 * k); nz(o, t, 0.5, 'lowpass', 500, 0.7, 0.08 * k, 0.05); },
+  wood: (o, t, k) => { nz(o, t, 0.18, 'bandpass', 700, 1.5, 0.6 * k); osc(o, t, 'triangle', 220, 90, 0.12, 0.25 * k); nz(o, t + 0.05, 0.25, 'bandpass', 1500, 3, 0.2 * k); },
+  grip: (o, t) => { nz(o, t, 0.2, 'bandpass', 4000, 6, 0.12, 0.02, 2500); },
 };
 function play(name, o) {
   if (!AC) return; o = o || {}; const t = AC.currentTime + (o.delay || 0);
@@ -86,9 +91,9 @@ function crowd(on) {
   } else if (!on && crowdG) { const g = crowdG; crowdG = null; g.gain.setTargetAtTime(0, AC.currentTime, 0.3); setTimeout(() => { try { g._src.stop(); } catch (e) { /* */ } }, 1500); }
 }
 function cheer(k) { if (!AC || !crowdG) return; const t = AC.currentTime; crowdG.gain.cancelScheduledValues(t); crowdG.gain.setTargetAtTime(0.08 + 0.35 * (k || 1), t, 0.08); crowdG.gain.setTargetAtTime(0.08, t + 0.8, 0.8); }
-// sparse menu tune: taiko pulse and a pentatonic flute-ish line
+// sparse menu tune: a frame drum, a low drone and a dorian recorder line
 let musicT = null, musicOn = false;
-const PENTA = [293.66, 349.23, 392, 440, 523.25, 587.33, 698.46];
+const PENTA = [293.66, 329.63, 349.23, 392, 440, 493.88, 523.25, 587.33]; // D dorian
 function flute(o, t, f, dur) { const x = AC.createOscillator(); x.type = 'triangle'; x.frequency.setValueAtTime(f * 0.97, t); x.frequency.linearRampToValueAtTime(f, t + 0.08); const vib = AC.createOscillator(); vib.frequency.value = 5; const vg = AC.createGain(); vg.gain.value = f * 0.012; vib.connect(vg); vg.connect(x.frequency); const g = AC.createGain(); env(g, t, 0.12, 0.12, dur); x.connect(g); g.connect(o); x.start(t); vib.start(t); x.stop(t + dur + 0.2); vib.stop(t + dur + 0.2); nz(o, t, dur * 0.6, 'bandpass', f * 2, 4, 0.03, 0.1); }
 function startMusic() {
   if (!AC || musicOn) return; musicOn = true; let step = 0;
@@ -96,6 +101,7 @@ function startMusic() {
     if (!musicOn) return; const t = AC.currentTime + 0.05; const o = out(0, 1, music);
     if (step % 8 === 0 || step % 8 === 3 || step % 8 === 6) S.drum(o, t, step % 8 === 0 ? 0.8 : 0.45);
     if (step % 4 === 0 && Math.random() < 0.7) flute(o, t, PENTA[(Math.random() * PENTA.length) | 0], 0.9 + Math.random());
+    if (step % 16 === 0) { osc(o, t, 'sawtooth', 73.4, 73.4, 5.2, 0.025, 0.8); osc(o, t, 'sawtooth', 110, 110, 5.2, 0.015, 0.8); }
     step++; musicT = setTimeout(tick, 330);
   };
   tick();

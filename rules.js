@@ -1,8 +1,9 @@
-// Higanbana Steel v1.0: combat rules. Pure data and functions, no rendering, so the same file runs in the browser and in Node tests.
+// Higanbana Steel v2.0: combat rules. Pure data and functions, no rendering, so the same file runs in the browser and in Node tests.
 // Fighter classes and their moves, armor and weapon tiers, how an attack resolves against a defender (block, parry, dodge, hit),
 // damage by hit location and swing power, armor dents, bleeding, limb injuries, stamina, guard breaks, and the Gauntlet shop.
 (function (root) {
 'use strict';
+const GE = (typeof module !== 'undefined' && module.exports) ? require('./gear.js') : root.HGSGear;
 // Stances are from the fighter's own point of view: 0 = left, 1 = top, 2 = right.
 // An attack from my right side arrives on the defender's left, so to block it they guard the mirrored side.
 const DIRS = ['left', 'top', 'right'];
@@ -21,6 +22,8 @@ const C = {
   THROW_SPEED: 7.5, THROW_T: 0.45, SHOVE_STAM: 20,
   SPIKE_DMG: 45, WALL_SPLAT_T: 1.0,
   POWER_MIN: 0.75, POWER_MAX: 1.35,
+  PERFECT_WIN: 0.14,     // guard moved to the right side this recently before the hit = deflect (perfect block)
+  DEFLECT_STUN: 0.45, CLASH_STUN: 0.36, TOPPLE: 3.4, FIRE_DPS: 9,
 };
 const LOC_MULT = { head: 1.45, torso: 1, arms: 0.7, legs: 0.8 };
 const ARMOR_TIERS = [
@@ -35,79 +38,24 @@ const WEAPON_TIERS = [
   { name: 'Steel', mult: 1.15, cost: 100 },
   { name: 'Masterwork', mult: 1.3, cost: 200 },
 ];
+// Classes, weapons, armor pieces and bodies live in gear.js. A class's .moves is its moveset with its default weapon; a fighter's
+// own moveset (f.moves) comes from GE.buildMoves(class, weapon, half-sword grip).
 // Move fields: kind light|heavy|shove, windup (s to impact), recover (s after), dmg, stam, reach (m), arc (deg half-angle),
-// feintBy (heavies: can feint until this many s into the windup), flags: unblockable, blunt, thrust, cleave, trip, hyper (s into windup
-// from which hits don't interrupt), lunge (m forward during windup), dirs (allowed stances; forced to top if [1]), lowSides (side
-// versions aim at the legs), push (shove distance).
-const CLASSES = {
-  ronin: {
-    name: 'Ronin', weapon: 'Katana', role: 'Fast cuts, light armor, a dash-draw that can\'t be blocked.',
-    hp: 110, speed: 1.06, scale: 0.98, voice: 1.12, cut: true,
-    wLen: 0.98, butt: 0.28, grip: 0.17, twoHand: true,
-    armor: { head: 1, torso: 1, arms: 1, legs: 0 },
-    moves: {
-      light: { name: 'Light cut', kind: 'light', windup: 0.44, recover: 0.32, dmg: 12, stam: 9, reach: 2.0, arc: 55 },
-      light2: { name: 'Follow cut', kind: 'light', windup: 0.38, recover: 0.30, dmg: 11, stam: 8, reach: 2.0, arc: 55 },
-      heavy: { name: 'Heavy cut', kind: 'heavy', windup: 0.72, recover: 0.50, dmg: 27, stam: 16, reach: 2.1, arc: 55, feintBy: 0.52 },
-      finisher: { name: 'Kesa-giri', kind: 'heavy', windup: 0.62, recover: 0.50, dmg: 31, stam: 16, reach: 2.1, arc: 55, feintBy: 0.44, note: 'Heavy right after a light' },
-      dodgeLight: { name: 'Wind-step cut', kind: 'light', windup: 0.30, recover: 0.36, dmg: 10, stam: 9, reach: 2.0, arc: 60, lunge: 1.0, note: 'Light during a dodge' },
-      special: { name: 'Flash draw', kind: 'heavy', windup: 0.60, recover: 0.62, dmg: 24, stam: 20, reach: 2.3, arc: 45, unblockable: true, lunge: 1.9, feintBy: 0, note: 'Heavy during a dodge. Unblockable dash cut (parry or dodge it)' },
-    },
-  },
-  knight: {
-    name: 'Knight-Errant', weapon: 'Longsword', role: 'Balanced, heavy plate, a pommel strike that dents armor and a shoulder bash.',
-    hp: 115, speed: 0.98, scale: 1.0, voice: 0.92, cut: true,
-    wLen: 1.08, butt: 0.26, grip: 0.2, twoHand: true,
-    armor: { head: 3, torso: 3, arms: 2, legs: 2 },
-    moves: {
-      light: { name: 'Light cut', kind: 'light', windup: 0.48, recover: 0.34, dmg: 12, stam: 9, reach: 2.15, arc: 52 },
-      light2: { name: 'Second cut', kind: 'light', windup: 0.42, recover: 0.32, dmg: 11, stam: 8, reach: 2.15, arc: 52 },
-      heavy: { name: 'Heavy cut', kind: 'heavy', windup: 0.82, recover: 0.52, dmg: 28, stam: 16, reach: 2.2, arc: 52, feintBy: 0.6 },
-      finisher: { name: 'Murder stroke', kind: 'heavy', windup: 0.70, recover: 0.55, dmg: 30, stam: 17, reach: 1.9, arc: 50, blunt: true, dirs: [1], feintBy: 0.48, note: 'Heavy after a light. Pommel-first overhead, dents armor, can knock down' },
-      dodgeLight: { name: 'Rising thrust', kind: 'light', windup: 0.34, recover: 0.38, dmg: 11, stam: 9, reach: 2.3, arc: 40, thrust: true, lunge: 0.8, note: 'Light during a dodge. Thrust that finds armor gaps' },
-      special: { name: 'Shoulder bash', kind: 'shove', windup: 0.30, recover: 0.50, dmg: 4, stam: 18, reach: 1.5, arc: 50, push: 3.2, unblockable: true, lunge: 1.4, note: 'Heavy during a dodge. Shove: drains stamina, throws them back' },
-    },
-  },
-  sohei: {
-    name: 'Sōhei', weapon: 'Naginata', role: 'Warrior monk. Longest reach, low sweeps that trip, a spinning wheel strike.',
-    hp: 105, speed: 1.0, scale: 1.0, voice: 1.0, cut: true,
-    wLen: 1.55, butt: 0.55, grip: 0.55, twoHand: true, pole: true,
-    armor: { head: 0, torso: 1, arms: 0, legs: 1 },
-    moves: {
-      light: { name: 'Thrust / slash', kind: 'light', windup: 0.5, recover: 0.36, dmg: 11, stam: 9, reach: 2.75, arc: 45, thrustTop: true },
-      light2: { name: 'Second thrust', kind: 'light', windup: 0.45, recover: 0.34, dmg: 10, stam: 8, reach: 2.75, arc: 45, thrustTop: true },
-      heavy: { name: 'Heavy sweep', kind: 'heavy', windup: 0.88, recover: 0.55, dmg: 26, stam: 16, reach: 2.9, arc: 60, lowSides: true, trip: true, feintBy: 0.62, note: 'Side heavies sweep the legs and trip' },
-      finisher: { name: 'Wheel strike', kind: 'heavy', windup: 0.72, recover: 0.60, dmg: 27, stam: 18, reach: 2.7, arc: 85, cleave: true, feintBy: 0.5, note: 'Heavy after a light. Wide spinning cut, hits everyone in front' },
-      dodgeLight: { name: 'Butt strike', kind: 'light', windup: 0.30, recover: 0.32, dmg: 8, stam: 8, reach: 1.7, arc: 55, blunt: true, note: 'Light during a dodge' },
-      special: { name: 'Temple kick', kind: 'shove', windup: 0.32, recover: 0.45, dmg: 3, stam: 15, reach: 1.55, arc: 45, push: 2.7, unblockable: true, lunge: 0.6, note: 'Heavy during a dodge. Front kick that pushes them away' },
-    },
-  },
-  reaver: {
-    name: 'Reaver', weapon: 'Great maul', role: 'Slow brute. Huge blunt hits, heavies can\'t be interrupted, a bull rush.',
-    hp: 130, speed: 0.9, scale: 1.08, voice: 0.78, cut: false,
-    wLen: 1.12, butt: 0.22, grip: 0.3, twoHand: true,
-    armor: { head: 2, torso: 2, arms: 1, legs: 1 },
-    moves: {
-      light: { name: 'Haft swing', kind: 'light', windup: 0.56, recover: 0.40, dmg: 15, stam: 11, reach: 2.05, arc: 55, blunt: true },
-      light2: { name: 'Back swing', kind: 'light', windup: 0.5, recover: 0.38, dmg: 14, stam: 10, reach: 2.05, arc: 55, blunt: true },
-      heavy: { name: 'Crushing blow', kind: 'heavy', windup: 1.0, recover: 0.62, dmg: 36, stam: 19, reach: 2.15, arc: 60, blunt: true, hyper: 0.22, cleave: true, feintBy: 0.7, note: 'Uninterruptible after the start' },
-      finisher: { name: 'Skull splitter', kind: 'heavy', windup: 0.9, recover: 0.66, dmg: 40, stam: 20, reach: 2.1, arc: 50, blunt: true, hyper: 0.2, dirs: [1], feintBy: 0.6, note: 'Heavy after a light. Overhead, uninterruptible' },
-      dodgeLight: { name: 'Haft jab', kind: 'light', windup: 0.32, recover: 0.36, dmg: 10, stam: 9, reach: 1.8, arc: 45, blunt: true, thrust: true, note: 'Light during a dodge' },
-      special: { name: 'Bull rush', kind: 'shove', windup: 0.42, recover: 0.6, dmg: 6, stam: 22, reach: 1.6, arc: 50, push: 3.6, unblockable: true, lunge: 2.8, hyper: 0.05, note: 'Heavy during a dodge. Charging shove' },
-    },
-  },
-};
-const CLASS_IDS = Object.keys(CLASSES);
+// feintBy (heavies: can feint until this many s into the windup), flags: unblockable, blunt, thrust, pierce (thrust that finds plate gaps),
+// cleave, trip, hyper (s into windup from which hits don't interrupt), lunge (m forward during windup), dirs (allowed stances), lowSides,
+// push (shove distance), flail (wraps around blocks), hook (hooks blocks: big stamina drain), dent (armor damage multiplier), anim.
+const CLASSES = GE.CLASSES;
+const CLASS_IDS = GE.CLASS_IDS;
 
-// ---------------------------------------------------------------- stamina
+// ---------------------------------------------------------------- stamina (max, regen and costs scale with body, armor weight and endurance)
 function spendStam(f, amt) {
-  f.stam -= amt; f.stamCd = C.STAM_DELAY;
+  f.stam -= amt * (f.stamCost || 1); f.stamCd = C.STAM_DELAY;
   if (f.stam <= 0) { f.stam = 0; f.exhausted = true; }
 }
 function regenStam(f, dt) {
   if (f.stamCd > 0) { f.stamCd -= dt; return; }
-  const rate = C.STAM_REGEN * (f.exhausted ? 0.8 : 1) * (f.state === 'idle' ? 1 : f.state === 'attack' ? 0 : 0.5);
-  f.stam = Math.min(C.STAM_MAX, f.stam + rate * dt);
+  const rate = C.STAM_REGEN * (f.regenMul || 1) * (f.exhausted ? 0.8 : 1) * (f.state === 'idle' ? 1 : f.state === 'attack' ? 0 : 0.5);
+  f.stam = Math.min(f.stamMax || C.STAM_MAX, f.stam + rate * dt);
   if (f.exhausted && f.stam >= C.EXHAUST_RECOVER) f.exhausted = false;
 }
 
@@ -120,21 +68,45 @@ function powerFromMouse(travel, sprinting) {
 const clampPower = (p) => Math.max(C.POWER_MIN, Math.min(C.POWER_MAX, p));
 
 // ---------------------------------------------------------------- attack resolution
-// def snapshot fields used: state, st (time in state), guard (stance, -1 when guard is down), move (current move or null), moveDir,
-// stam, iframe (bool), facingOk (attacker is in front of the defender), hyperOn.
-function canBlock(def) {
-  if (def.guard < 0 || !def.facingOk) return false;
-  return def.state === 'idle' || def.state === 'blockstun' || def.state === 'gbHold';
-}
-function resolveAttack(def, move, dir) {
+// def snapshot fields used: state, st (time in state), guard (stance, -1 when guard is down), guardAge (s since the guard moved to this
+// side), move (current move or null), moveDir, stam, iframe (bool), facingOk (attacker is in front), feinted, perfectWin, exhausted.
+// ctx (from the sim's blade sweep): contact = 'blade' | 'shield' | '' when the attacking weapon physically met the defender's weapon or shield.
+function canBlockState(def) { return def.facingOk && (def.state === 'idle' || def.state === 'blockstun' || def.state === 'gbHold'); }
+function canBlock(def) { return def.guard >= 0 && canBlockState(def); }
+function resolveAttack(def, move, dir, ctx) {
+  ctx = ctx || {};
   if (def.state === 'dead' || def.state === 'fall' || def.state === 'exec' || def.state === 'execVictim') return 'none';
   if (def.iframe || def.state === 'getup') return 'dodge';
   const side = mirror(dir);
   if (move.kind !== 'shove' && def.state === 'attack' && def.move && def.move.kind === 'heavy' && !def.feinted && def.moveDir === side && def.st <= C.PARRY_WIN && def.facingOk) return 'parry';
   if (move.unblockable) return 'hit';
-  if (canBlock(def) && def.guard === side) return def.stam <= 0 ? 'crush' : 'block';
-  return 'hit';
+  // blades crossing while both swing: a clash, both recoil
+  if (ctx.contact === 'blade' && move.kind !== 'shove' && def.state === 'attack' && def.move && def.move.kind !== 'shove' && !def.hyperOn && def.st >= (def.move.windupEff || 0) * 0.45 && def.st < (def.move.windupEff || 0)) return 'clash';
+  const ruled = canBlock(def) && def.guard === side;
+  // physical contact blocks even when the guard is on another side (rules are the fallback when nothing touched)
+  const physical = !!ctx.contact && canBlockState(def) && (def.guard >= 0 || ctx.contact === 'shield');
+  if (!ruled && !physical) return 'hit';
+  if (def.stam <= 0) return 'crush';
+  if (ruled && !def.exhausted && def.guardAge != null && def.guardAge <= (def.perfectWin || C.PERFECT_WIN) && move.kind !== 'shove') return 'deflect';
+  return 'block';
 }
+// How a block goes, from the force behind the attack (weapon weight, power, strength, heavy or light) against the force of the guard
+// (weapon weight or shield, strength). Strong blocks cost little and bounce the attacker; weak blocks cost more, let damage through
+// (chip) and stun longer. att/def: {wKg, strRel, shield {block}, twoHand, stamCost}.
+function blockOutcome(att, def, move, power, dmg) {
+  const heavy = move.kind === 'heavy';
+  const aF = Math.sqrt(att.wKg || 1.5) * (power || 1) * (att.strRel || 1) * (heavy ? 1.55 : 1) * (move.hook ? 1.25 : 1);
+  let dF = def.shield ? def.shield.block * 1.15 : Math.sqrt(def.wKg || 1.5) * (def.twoHand ? 1.1 : 0.85);
+  dF *= (def.strRel || 1); if (def.exhausted) dF *= 0.7;
+  if (move.flail && def.shield) dF *= 0.7;
+  const r = dF / aF;
+  let stam = (heavy ? C.BLOCK_STAM_H : C.BLOCK_STAM_L) * clamp(1.45 - 0.55 * r, 0.35, 1.9) * (def.shield ? 0.72 : 1) * (move.hook ? 1.8 : 1);
+  let chipF = Math.max(heavy ? C.HEAVY_CHIP * 0.5 : 0, (1 - r) * 0.35); if (def.shield && !move.flail) chipF *= 0.45; if (move.flail) chipF += 0.08;
+  chipF = clamp(chipF, 0, 0.35);
+  const stun = (heavy ? 0.32 : 0.18) * clamp(1.3 - 0.3 * r, 0.7, 1.6);
+  return { ratio: r, stam, chip: (dmg || 0) * chipF, chipF, stun, recoil: r >= 1.15 ? (heavy ? 0.4 : 0.3) : 0, weak: r < 0.8 };
+}
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 // guard break: att grabs def
 function resolveGB(def) {
   if (def.iframe) return 'whiff';
@@ -145,10 +117,9 @@ function resolveGB(def) {
 const gbCountered = (heldFor, pressed) => pressed && heldFor <= C.GB_COUNTER_WIN;
 
 // ---------------------------------------------------------------- damage
-// att: {cls, wTier, weakArm, exhausted}; def: {armor:{loc:{tier,int}}}. Returns the numbers, and mutates nothing.
+// att: {cls, wTier, weakArm, exhausted, dmgMul (strength)}; def: {armor:{loc:{tier,int,bonus}}}. Returns the numbers, mutates nothing.
 function computeDamage(att, def, move, loc, power) {
-  const cls = CLASSES[att.cls];
-  let raw = move.dmg * clampPower(power || 1) * WEAPON_TIERS[att.wTier | 0].mult * LOC_MULT[loc];
+  let raw = move.dmg * clampPower(power || 1) * WEAPON_TIERS[att.wTier == null ? 1 : att.wTier | 0].mult * LOC_MULT[loc] * (att.dmgMul || 1);
   if (att.weakArm) raw *= 0.78;
   if (att.exhausted) raw *= 0.8;
   const piece = def.armor && def.armor[loc];
@@ -156,12 +127,13 @@ function computeDamage(att, def, move, loc, power) {
   if (piece && piece.tier > 0 && piece.int > 0) {
     const T = ARMOR_TIERS[piece.tier];
     red = T.red * (0.35 + 0.65 * piece.int);
-    if (move.blunt) red *= 0.5; else if (move.thrust) red *= 0.65;
-    armorDmg = (raw * (move.blunt ? 1.9 : move.thrust ? 1.25 : 1)) / T.hp;
+    if (move.blunt) red *= 0.5; else if (move.pierce) red *= 0.45; else if (move.thrust) red *= 0.65;
+    armorDmg = (raw * (move.blunt ? 1.9 : move.pierce ? 1.4 : move.thrust ? 1.25 : 1) * (move.dent || 1)) / T.hp;
     pieceOff = piece.int - armorDmg <= 0;
   }
+  if (piece && piece.bonus) red += piece.bonus * (move.blunt ? 0.5 : 1);
   const dmg = raw * (1 - red);
-  const cutting = !move.blunt && cls.cut !== false;
+  const cutting = !move.blunt || move.spiked;
   const bleed = cutting && red < 0.2 && dmg >= 6 ? Math.min(3, dmg * 0.03) : 0;
   return { dmg, raw, red, armorDmg, pieceOff, bleed, loc };
 }
@@ -175,12 +147,15 @@ function applyDamage(def, res) {
   if (res.loc === 'arms') { def.armDmg = (def.armDmg || 0) + res.raw; if (def.armDmg >= C.WEAK_AT) def.weakArm = true; }
   return def.hp <= 0;
 }
-// does this hit knock the defender down?
-function knocksDown(def, move, loc, power, blocked) {
+// momentum of a hit: weapon weight, swing power and the attacker's strength
+const hitImpact = (att, move, power) => Math.sqrt(att.wKg || 1.5) * (power || 1) * (att.strRel || 1) * (move.kind === 'heavy' ? 1 : 0.45);
+// does this hit knock the defender down? Heavy, strong hits topple light fighters (def.poise = mass / 95)
+function knocksDown(def, move, loc, power, blocked, att) {
   if (blocked || move.kind === 'light') return false;
   if (def.exhausted) return true;
   if (move.trip && loc === 'legs') return true;
   if (loc === 'head' && power >= 1.12 && (move.blunt || !(def.armor && def.armor.head && def.armor.head.tier >= 2))) return true;
+  if (att && move.kind === 'heavy' && loc !== 'arms' && hitImpact(att, move, power) > C.TOPPLE * (def.poise || 1.3)) return true;
   return false;
 }
 // default hit location when geometry gives none (also used by tests)
@@ -192,18 +167,20 @@ function locWeights(move, dir) {
 }
 function pickLoc(w, r) { let acc = 0; for (const l of LOCS) { acc += w[l] || 0; if (r < acc) return l; } return 'torso'; }
 
-// effective move timing for a fighter
+// effective move timing for a fighter: class speed, how well their strength handles the weapon (swingMul), injuries, exhaustion
 function moveTiming(f, move) {
   const cls = CLASSES[f.cls];
   let k = 1 / cls.speed;
+  if (move.kind !== 'shove') k *= (f.swingMul || 1);
   if (f.weakArm) k *= 1.12;
   if (f.exhausted) k *= 1.18;
+  if (f.bossSpeed) k /= f.bossSpeed;
   return { windup: move.windup * k, recover: move.recover * k };
 }
 const moveSpeed = (f) => {
-  let s = CLASSES[f.cls].speed; if (f.limp) s *= 0.68; if (f.exhausted) s *= 0.75; return s;
+  let s = CLASSES[f.cls].speed * (f.speedMul || 1); if (f.limp) s *= 0.68; if (f.exhausted) s *= 0.75; if (f.bossSpeed) s *= f.bossSpeed; return s;
 };
-function newArmor(spec) { const a = {}; for (const l of LOCS) { const t = (spec && spec[l]) | 0; a[l] = { tier: t, int: t > 0 ? 1 : 0, max: t }; } return a; }
+function newArmor(spec) { const a = {}; for (const l of LOCS) { const t = (spec && spec[l]) | 0; a[l] = { tier: t, int: t > 0 ? 1 : 0, max: t, bonus: (spec && spec.bonus && spec.bonus[l]) || 0 }; } return a; }
 
 // ---------------------------------------------------------------- Gauntlet (run state, shop, waves)
 function newRun(cls) {
@@ -216,9 +193,9 @@ function shopItems(run) {
     const t = run.armor[l];
     if (t < 3) { const T = ARMOR_TIERS[t + 1]; out.push({ id: 'armor:' + l, name: `${T.name} ${SLOT_NAMES[l].toLowerCase()}`, cost: T.cost, desc: `${SLOT_NAMES[l]}: cuts ${Math.round(T.red * 100)}% of hits there until it breaks`, can: run.gold >= T.cost }); }
   }
-  if (run.wTier < 3) { const W = WEAPON_TIERS[run.wTier + 1]; out.push({ id: 'weapon', name: `${W.name} ${CLASSES[run.cls].weapon.toLowerCase()}`, cost: W.cost, desc: `Weapon damage x${W.mult}`, can: run.gold >= W.cost }); }
+  if (run.wTier < 3) { const W = WEAPON_TIERS[run.wTier + 1]; out.push({ id: 'weapon', name: `${W.name} ${GE.WEAPONS[CLASSES[run.cls].weapon].name.toLowerCase()}`, cost: W.cost, desc: `Weapon damage x${W.mult}`, can: run.gold >= W.cost }); }
   out.push({ id: 'bandage', name: 'Bandages', cost: 15, desc: 'Heal 40% of your health now', can: run.gold >= 15 && run.hpFrac < 1 });
-  for (const c of CLASS_IDS) if (c !== run.cls) out.push({ id: 'class:' + c, name: `Swap to ${CLASSES[c].name} (${CLASSES[c].weapon})`, cost: 50, desc: 'Change fighter, keeps your armor and weapon quality', can: run.gold >= 50 });
+  for (const c of CLASS_IDS) if (c !== run.cls) out.push({ id: 'class:' + c, name: `Swap to ${CLASSES[c].name} (${GE.WEAPONS[CLASSES[c].weapon].name})`, cost: 50, desc: 'Change fighter, keeps your armor and weapon quality', can: run.gold >= 50 });
   return out;
 }
 function buy(run, id) {
@@ -251,6 +228,6 @@ function waveSpec(n, rand) {
 const killGold = (tier) => 20 + 15 * tier;
 const waveGold = (n) => 25 + 10 * n;
 
-const API = { DIRS, LOCS, mirror, C, LOC_MULT, ARMOR_TIERS, WEAPON_TIERS, CLASSES, CLASS_IDS, spendStam, regenStam, powerFromMouse, clampPower, canBlock, resolveAttack, resolveGB, gbCountered, computeDamage, applyDamage, knocksDown, locWeights, pickLoc, moveTiming, moveSpeed, newArmor, newRun, shopItems, buy, waveSpec, killGold, waveGold, TIER_NAMES, SLOT_NAMES };
+const API = { GE, canBlockState, blockOutcome, hitImpact, DIRS, LOCS, mirror, C, LOC_MULT, ARMOR_TIERS, WEAPON_TIERS, CLASSES, CLASS_IDS, spendStam, regenStam, powerFromMouse, clampPower, canBlock, resolveAttack, resolveGB, gbCountered, computeDamage, applyDamage, knocksDown, locWeights, pickLoc, moveTiming, moveSpeed, newArmor, newRun, shopItems, buy, waveSpec, killGold, waveGold, TIER_NAMES, SLOT_NAMES };
 if (typeof module !== 'undefined' && module.exports) module.exports = API; else root.HGSRules = API;
 })(typeof window !== 'undefined' ? window : globalThis);
